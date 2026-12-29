@@ -130,13 +130,43 @@ async function submit(e){
 }
 
 const store=()=>{try{localStorage.saved=JSON.stringify(saved)}catch{}};
-async function save(r,quiet){
+const swReg='serviceWorker'in navigator?navigator.serviceWorker.register('sw.js').catch(e=>{console.error(e);return null}):Promise.resolve(null);
+// ينتظر تفعيل Service Worker وتحكّمه بالصفحة
+async function swActive(){
+ if(!await swReg)return false;
+ if(navigator.serviceWorker.controller)return true;
+ await Promise.race([new Promise(ok=>navigator.serviceWorker.addEventListener('controllerchange',ok,{once:true})),new Promise(ok=>setTimeout(ok,4000))]);
+ return !!navigator.serviceWorker.controller;
+}
+// يتأكد أن الرابط صوت قابل للتشغيل، لأن الاستجابة المعتمة لا تكشف أخطاء مثل 404
+const playable=url=>new Promise(ok=>{const a=new Audio(),done=v=>{clearTimeout(t);a.onloadedmetadata=a.onerror=null;a.removeAttribute('src');a.load();ok(v)},t=setTimeout(done,20000,false);
+ a.preload='metadata';a.onloadedmetadata=()=>done(true);a.onerror=()=>done(false);a.src=url});
+
+const pending=new Map();
+async function download(url){
+ const c=await caches.open(AUDIO);
+ if(await c.match(url,{ignoreVary:true}))return;
+ let res;
+ try{res=await fetch(url,{mode:'cors'})}
+ catch{
+  if(!await playable(url))throw Error('الرابط لا يعمل أو ليس ملفاً صوتياً');
+  res=await fetch(url,{mode:'no-cors'});
+ }
+ if(res.type!=='opaque'&&res.status!==200)throw Error('الخادم أعاد الخطأ '+res.status);
+ await c.put(url,res);
+}
+async function save(r,quiet,btn){
  if(!user){if(!quiet)authDialog();return}
- if(!window.caches)return quiet||toast('الحفظ يحتاج استضافة على https');
- try{const c=await caches.open(AUDIO);if(!await c.match(r.url)){const res=await fetch(r.url,{mode:'cors'});if(res.status!==200)throw 0;await c.put(r.url,res)}
-  if(!saved.some(x=>x.id===r.id)){saved.push({id:r.id,title:r.title,url:r.url,type:'mp3',sheikh:r.sheikh,sheikh_id:r.sheikh_id});store()}
-  navigator.storage?.persist?.();if(!quiet)toast('حُفظت للاستماع بدون نت')
- }catch{if(!quiet)toast('تعذر الحفظ: الموقع المصدر يمنع التنزيل أو المساحة ممتلئة')}
+ if(btn){btn.disabled=true;btn.textContent='جاري الحفظ...'}
+ let done=false;
+ try{
+  if(!window.caches||!await swActive())throw Error('خدمة العمل بدون نت غير مفعّلة. افتح الموقع عبر https وأعد تحميل الصفحة');
+  if(!pending.has(r.url))pending.set(r.url,download(r.url).finally(()=>pending.delete(r.url)));
+  await pending.get(r.url);
+  if(!saved.some(x=>x.id===r.id)){const next=[...saved,{id:r.id,title:r.title,url:r.url,type:'mp3',sheikh:r.sheikh,sheikh_id:r.sheikh_id}];localStorage.saved=JSON.stringify(next);saved.push(next.at(-1))}
+  done=true;navigator.storage?.persist?.();if(!quiet)toast('حُفظت للاستماع بدون نت');
+ }catch(e){console.error(e);if(!quiet)toast(e.name==='QuotaExceededError'?'مساحة التخزين ممتلئة':e.name==='TypeError'?'تعذر التنزيل. تحقق من الاتصال':e.message)}
+ finally{if(btn){btn.disabled=done;btn.textContent=done?'محفوظة ✓':'حفظ بدون نت'}}
 }
 
 const script=src=>new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=()=>{s.remove();no(Error('تعذر تحميل المشغل'))};document.head.append(s)});
@@ -188,7 +218,7 @@ document.addEventListener('click',run(async e=>{
  if(d.v)return go(d.v);
  if(d.sheikh)return go('sheikh',d.sheikh,d.name);
  if(d.play)return play(shown,+d.play);
- if(d.save)return save(shown[d.save]);
+ if(d.save)return save(shown[d.save],false,el);
  if(d.unsave){const [r]=saved.splice(+d.unsave,1);store();if(!saved.some(x=>x.url===r.url))await(await caches.open(AUDIO)).delete(r.url);return go('saved')}
  if(d.ok){await q(sb.from('sheikhs').update({is_approved:true}).eq('id',d.s));await q(sb.from('recitations').update({is_approved:true}).eq('id',d.ok));toast('نُشرت التلاوة');return go(...current)}
  if(!confirmTwice(el))return;
@@ -202,7 +232,6 @@ document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.matches('.s
 sb?.auth.onAuthStateChange((_,s)=>setTimeout(async()=>{user=s?.user||null;$('#authBtn').textContent=user?'خروج':'دخول';
  isAdmin=false;if(user){const {data}=await sb.rpc('is_admin');isAdmin=!!data}else pin=false;
  if(view==='add'||view==='admin')go(user?view:'home')}));
-if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').catch(console.error);
 addEventListener('offline',()=>{toast('أنت بدون نت، هذه محفوظاتك');go('saved')});
 go(navigator.onLine?'home':'saved');
 </script></body></html>
