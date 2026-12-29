@@ -25,7 +25,11 @@ input,select{width:100%;margin-bottom:8px}
 #ctl{display:flex;gap:8px;align-items:center;direction:ltr}#ctl input{margin:0;accent-color:var(--gold);flex:1}
 #embed iframe{width:100%;height:152px;border:0}
 dialog{background:var(--bg);color:var(--tx);border:1px solid var(--gold);border-radius:12px;width:min(92vw,420px)}
-#msg{position:fixed;top:12px;inset-inline:16px;background:var(--gold);color:#090D0C;border-radius:8px;padding:8px 14px;z-index:9}
+#msg{position:fixed;bottom:calc(16px + env(safe-area-inset-bottom));inset-inline:16px;max-width:420px;margin-inline:auto;text-align:center;background:var(--gold);color:#090D0C;font-weight:700;border-radius:12px;padding:12px 16px;box-shadow:0 8px 24px #000a;z-index:9}
+#msg.ok{background:#1E7A45;color:#fff}#msg.err{background:#8F2D2D;color:#fff}
+button:disabled{opacity:.75;cursor:default}
+.save{display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}button.cancel{border-color:#d96c6c;color:#ffb4b4}
+button.done,button.done:disabled{background:#1E7A45;border-color:#46b475;color:#fff;opacity:1}
 </style></head><body>
 <header><h1>نوادر التلاوات</h1><div><button id="authBtn">دخول</button> <button id="lock" aria-label="لوحة المدير">🔒</button></div></header>
 <nav><button data-v="home">الشيوخ</button><button data-v="saved">محفوظاتي (بدون نت)</button><button data-v="add">إضافة تلاوة</button></nav>
@@ -42,17 +46,18 @@ const SUPABASE_URL="https://rwufykxqtdlcuftfkecy.supabase.co";
 const SUPABASE_ANON_KEY="sb_publishable_lR79TIMf_ksyJ5_mtPMd4Q_Bn5Sgwvr";
 const ADMIN_PIN="2026"; // يخفي اللوحة فقط؛ الحماية الفعلية في سياسات قاعدة البيانات
 const sb=window.supabase?.createClient(SUPABASE_URL,SUPABASE_ANON_KEY);
-const $=s=>document.querySelector(s),app=$('#app'),au=$('#au'),AUDIO='tilawat-audio';
+const $=s=>document.querySelector(s),app=$('#app'),au=$('#au'),AUDIO='nawader-offline-v1';
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
 let user=null,isAdmin=false,pin=false,view='home',list=[],idx=-1,yt=null,token=0,draw=0,timer;
 let saved=[];try{saved=JSON.parse(localStorage.saved||'[]')}catch{}
-const toast=t=>{const m=$('#msg');m.textContent=t;m.hidden=false;clearTimeout(timer);timer=setTimeout(()=>m.hidden=true,4000)};
+const toast=(t,kind='')=>{const m=$('#msg'),p=$('#player');m.textContent=t;m.className=kind;
+ m.style.bottom=p.hidden?'':p.offsetHeight+12+'px';m.hidden=false;clearTimeout(timer);timer=setTimeout(()=>m.hidden=true,3000)};
 const q=async p=>{const {data,error}=await p;if(error)throw error;return data};
 const run=f=>async(...a)=>{try{await f(...a)}catch(e){console.error(e);toast(e.code==='23505'?'الاسم موجود وقيد المراجعة':navigator.onLine?'تعذر التنفيذ: '+e.message:'لا يوجد اتصال. افتح محفوظاتي')}};
 
 function row(r,i,extra=''){return `<div class="row${list[idx]?.id===r.id?' on':''}" data-id="${esc(r.id)}"><button data-play="${i}" aria-label="تشغيل">▶</button>
 <div class="t">${esc(r.title)}<small>${esc(r.sheikh||'')} ${r.type}</small></div>${extra}</div>`}
-const tools=(r,i)=>(r.type==='mp3'?`<button data-save="${i}">حفظ بدون نت</button>`:'')+(isAdmin&&pin?`<button data-del="${esc(r.id)}">حذف</button>`:'');
+const tools=(r,i)=>(r.type==='mp3'?saveButton(r,i):'')+(isAdmin&&pin?`<button data-del="${esc(r.id)}">حذف</button>`:'');
 
 let shown=[];
 const views={
@@ -139,34 +144,81 @@ async function swActive(){
  return !!navigator.serviceWorker.controller;
 }
 // يتأكد أن الرابط صوت قابل للتشغيل، لأن الاستجابة المعتمة لا تكشف أخطاء مثل 404
-const playable=url=>new Promise(ok=>{const a=new Audio(),done=v=>{clearTimeout(t);a.onloadedmetadata=a.onerror=null;a.removeAttribute('src');a.load();ok(v)},t=setTimeout(done,20000,false);
- a.preload='metadata';a.onloadedmetadata=()=>done(true);a.onerror=()=>done(false);a.src=url});
+const playable=(url,signal)=>new Promise(ok=>{if(signal.aborted)return ok(false);const a=new Audio(),stop=()=>done(false),done=v=>{clearTimeout(t);signal.removeEventListener('abort',stop);a.onloadedmetadata=a.onerror=null;a.removeAttribute('src');a.load();ok(v)},t=setTimeout(done,60000,false);
+ signal.addEventListener('abort',stop);a.preload='metadata';a.onloadedmetadata=()=>done(true);a.onerror=()=>done(false);a.src=url});
 
-const pending=new Map();
-async function download(url){
+const pending=new Map(); // url -> {promise, pct, ids}
+const isSaved=id=>saved.some(x=>x.id===id);
+function btnState(id,url){
+ if(isSaved(id))return{text:'محفوظ بدون نت ✓',off:true,done:true};
+ const job=pending.get(url);
+ if(job?.ids.has(id))return{text:job.pct==null?'جاري التحميل... ⏳':`جاري التحميل ${job.pct}% ⏳`,off:true};
+ return{text:'حفظ بدون نت',off:false};
+}
+function saveButton(r,i){const s=btnState(r.id,r.url),busy=s.off&&!s.done;
+ return `<span class="save"><button data-save="${i}"${s.done?' class="done"':''}${s.off?' disabled':''}>${s.text}</button><button class="cancel" data-cancel="${i}"${busy?'':' hidden'}>إلغاء ✕</button></span>`}
+// نحدّث الأزرار في مكانها حتى لا تضيع ضغطة «إلغاء» أثناء تغيّر النسبة
+function syncButton(r){const s=btnState(r.id,r.url);
+ document.querySelectorAll(`.row[data-id="${CSS.escape(r.id)}"] .save`).forEach(w=>{const [b,x]=w.children;b.textContent=s.text;b.disabled=s.off;b.classList.toggle('done',!!s.done);x.hidden=!s.off||!!s.done})}
+function cancelSave(r){const job=pending.get(r.url);if(!job)return;
+ pending.delete(r.url);job.ctrl.abort();job.ids.forEach(syncButton);toast('أُلغي التحميل ولم يُحفظ الملف')}
+
+async function download(url,job,signal,progress){
  const c=await caches.open(AUDIO);
  if(await c.match(url,{ignoreVary:true}))return;
  let res;
- try{res=await fetch(url,{mode:'cors'})}
- catch{
-  if(!await playable(url))throw Error('الرابط لا يعمل أو ليس ملفاً صوتياً');
-  res=await fetch(url,{mode:'no-cors'});
- }
- if(res.type!=='opaque'&&res.status!==200)throw Error('الخادم أعاد الخطأ '+res.status);
- await c.put(url,res);
-}
-async function save(r,quiet,btn){
- if(!user){if(!quiet)authDialog();return}
- if(btn){btn.disabled=true;btn.textContent='جاري الحفظ...'}
- let done=false;
  try{
-  if(!window.caches||!await swActive())throw Error('خدمة العمل بدون نت غير مفعّلة. افتح الموقع عبر https وأعد تحميل الصفحة');
-  if(!pending.has(r.url))pending.set(r.url,download(r.url).finally(()=>pending.delete(r.url)));
-  await pending.get(r.url);
-  if(!saved.some(x=>x.id===r.id)){const next=[...saved,{id:r.id,title:r.title,url:r.url,type:'mp3',sheikh:r.sheikh,sheikh_id:r.sheikh_id}];localStorage.saved=JSON.stringify(next);saved.push(next.at(-1))}
-  done=true;navigator.storage?.persist?.();if(!quiet)toast('حُفظت للاستماع بدون نت');
- }catch(e){console.error(e);if(!quiet)toast(e.name==='QuotaExceededError'?'مساحة التخزين ممتلئة':e.name==='TypeError'?'تعذر التنزيل. تحقق من الاتصال':e.message)}
- finally{if(btn){btn.disabled=done;btn.textContent=done?'محفوظة ✓':'حفظ بدون نت'}}
+  res=await fetch(url,{mode:'cors',signal});
+  if(res.status===200)res=await readAll(res,job,progress); // فشل القراءة ينتقل أيضاً إلى البديل
+ }catch(e){
+  if(signal.aborted||!navigator.onLine)throw e;
+  // البديل الفوري عند منع CORS (حتى بعد Redirect). لا تتوفر نسبة التقدم هنا
+  job.pct=null;
+  const [opaque,ok]=await Promise.all([fetch(url,{mode:'no-cors',signal}),playable(url,signal)]);
+  if(!ok)throw Error('الرابط لا يعمل أو ليس ملفاً صوتياً');
+  res=opaque;
+ }
+ if(res.type!=='opaque'){
+  if(res.status!==200)throw Error('الخادم أعاد الخطأ '+res.status);
+ }
+ signal.throwIfAborted();
+ await c.put(url,res);
+ if(signal.aborted){await c.delete(url);signal.throwIfAborted()} // أُلغي أثناء الكتابة
+}
+async function readAll(res,job,progress){
+  const total=+res.headers.get('Content-Length'),reader=res.body.getReader(),chunks=[];let got=0;
+  for(;;){const {done,value}=await reader.read();if(done)break;chunks.push(value);got+=value.length;
+   if(total){const pct=Math.min(99,Math.floor(got/total*100));if(pct!==job.pct){job.pct=pct;progress()}}}
+  return new Response(new Blob(chunks),{headers:{'Content-Type':res.headers.get('Content-Type')||'audio/mpeg','Content-Length':String(got)}});
+}
+async function save(r){
+ if(!user)return authDialog();
+ if(isSaved(r.id))return;
+ let job=pending.get(r.url);
+ if(!job){
+  const ctrl=new AbortController(),stop=()=>ctrl.abort();addEventListener('offline',stop);
+  job={pct:null,ids:new Map(),ctrl};pending.set(r.url,job);
+  const current=job,progress=()=>{if(!ctrl.signal.aborted)current.ids.forEach(syncButton)};
+  job.promise=(async()=>{
+   if(!window.caches||!await swActive())throw Error('العمل بدون نت غير مفعّل. افتح الموقع عبر https وأعد تحميل الصفحة');
+   ctrl.signal.throwIfAborted();
+   await download(r.url,current,ctrl.signal,progress);
+  })().finally(()=>{removeEventListener('offline',stop);if(pending.get(r.url)===current)pending.delete(r.url)});
+ }
+ job.ids.set(r.id,r);syncButton(r);
+ try{
+  await job.promise;
+  if(job.ctrl.signal.aborted)return;
+  if(!isSaved(r.id)){const item={id:r.id,title:r.title,url:r.url,type:'mp3',sheikh:r.sheikh,sheikh_id:r.sheikh_id};localStorage.saved=JSON.stringify([...saved,item]);saved.push(item)}
+  navigator.storage?.persist?.();
+  toast('تم حفظ التلاوة للاستماع بدون إنترنت','ok');
+ }catch(e){
+  if(job.ctrl.signal.aborted&&navigator.onLine)return; // إلغاء من المستخدم
+  console.error(e);
+  toast(!navigator.onLine?'انقطع الإنترنت ولم يكتمل الحفظ. أعد المحاولة بعد الاتصال'
+   :e.name==='QuotaExceededError'?'مساحة التخزين ممتلئة. احذف بعض المحفوظات'
+   :e.name==='TypeError'?'تعذر التحميل. تحقق من الاتصال وحاول مجدداً':e.message,'err');
+ }finally{syncButton(r)}
 }
 
 const script=src=>new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=()=>{s.remove();no(Error('تعذر تحميل المشغل'))};document.head.append(s)});
@@ -180,7 +232,7 @@ const play=run(async(items,i)=>{
  $('#player').hidden=false;$('#now').textContent=r.title+' | '+r.sheikh;$('#seek').value=0;$('#time').textContent='0:00';
  $('#seek').disabled=$('#pp').disabled=r.type==='spotify';$('#pp').textContent='▶';
  document.querySelectorAll('.row[data-id]').forEach(e=>e.classList.toggle('on',e.dataset.id===r.id));
- if(r.type==='mp3'){au.src=r.url;au.play().catch(()=>{});save(r,true);
+ if(r.type==='mp3'){au.src=r.url;au.play().catch(()=>{});
   if('mediaSession'in navigator)navigator.mediaSession.metadata=new MediaMetadata({title:r.title,artist:r.sheikh})}
  else if(!navigator.onLine)toast('هذه التلاوة تحتاج اتصالاً بالإنترنت');
  else if(r.type==='spotify')$('#embed').innerHTML=`<iframe title="Spotify" allow="autoplay; encrypted-media" src="https://open.spotify.com/embed/${spPath(r.url)}"></iframe>`;
@@ -214,12 +266,13 @@ $('#lock').onclick=()=>{
 
 const removeFiles=async rows=>{const p=rows.map(x=>x.storage_path).filter(Boolean);if(p.length)await q(sb.storage.from('audio-files').remove(p))};
 document.addEventListener('click',run(async e=>{
- const el=e.target.closest('[data-v],[data-sheikh],[data-play],[data-save],[data-unsave],[data-ok],[data-del],[data-delsheikh]');if(!el)return;const d=el.dataset;
+ const el=e.target.closest('[data-v],[data-sheikh],[data-play],[data-save],[data-cancel],[data-unsave],[data-ok],[data-del],[data-delsheikh]');if(!el)return;const d=el.dataset;
  if(d.v)return go(d.v);
  if(d.sheikh)return go('sheikh',d.sheikh,d.name);
  if(d.play)return play(shown,+d.play);
- if(d.save)return save(shown[d.save],false,el);
- if(d.unsave){const [r]=saved.splice(+d.unsave,1);store();if(!saved.some(x=>x.url===r.url))await(await caches.open(AUDIO)).delete(r.url);return go('saved')}
+ if(d.save)return save(shown[d.save]);
+ if(d.cancel)return cancelSave(shown[d.cancel]);
+ if(d.unsave){const [r]=saved.splice(+d.unsave,1);store();if(!saved.some(x=>x.url===r.url))for(const n of[AUDIO,'tilawat-audio'])await(await caches.open(n)).delete(r.url);return go('saved')}
  if(d.ok){await q(sb.from('sheikhs').update({is_approved:true}).eq('id',d.s));await q(sb.from('recitations').update({is_approved:true}).eq('id',d.ok));toast('نُشرت التلاوة');return go(...current)}
  if(!confirmTwice(el))return;
  if(d.del){const rows=await q(sb.from('recitations').delete().eq('id',d.del).select('storage_path'));await removeFiles(rows)}
@@ -232,6 +285,7 @@ document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.matches('.s
 sb?.auth.onAuthStateChange((_,s)=>setTimeout(async()=>{user=s?.user||null;$('#authBtn').textContent=user?'خروج':'دخول';
  isAdmin=false;if(user){const {data}=await sb.rpc('is_admin');isAdmin=!!data}else pin=false;
  if(view==='add'||view==='admin')go(user?view:'home')}));
-addEventListener('offline',()=>{toast('أنت بدون نت، هذه محفوظاتك');go('saved')});
+addEventListener('offline',()=>{if(pending.size)return; // نبقى في الصفحة ليظهر خطأ الحفظ
+ toast('أنت بدون نت، هذه محفوظاتك');go('saved')});
 go(navigator.onLine?'home':'saved');
 </script></body></html>
