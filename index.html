@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="ar" dir="rtl"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>نوادر التلاوات</title><meta name="theme-color" content="#090D0C">
+<link rel="manifest" href="manifest.json"><link rel="icon" href="icon.svg">
+<link href="https://fonts.googleapis.com/css2?family=Amiri:wght@700&family=Cairo:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#090D0C;--em:#0B3D30;--gold:#D4AF37;--tx:#F1F0E8;--mu:#A9B8B1;color-scheme:dark}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--tx);font-family:Cairo,sans-serif;line-height:1.7;padding-bottom:250px}
+header,main,nav{max-width:760px;margin:auto;padding:0 16px}
+header{display:flex;justify-content:space-between;align-items:center;padding-top:calc(12px + env(safe-area-inset-top))}
+h1,h2{font-family:Amiri,serif;color:var(--gold);margin:8px 0}h1{font-size:2rem}
+button,input,select{font:inherit;color:var(--tx);background:#101a17;border:1px solid #24564a;border-radius:8px;padding:8px 12px}
+button{cursor:pointer}button.go{background:var(--gold);color:#090D0C;border-color:var(--gold);font-weight:700}
+:focus-visible{outline:2px solid var(--gold);outline-offset:2px}
+nav{display:flex;gap:6px;flex-wrap:wrap;margin-block:8px}nav button[aria-current=true]{background:var(--em);border-color:var(--gold)}
+input,select{width:100%;margin-bottom:8px}
+.row{display:flex;gap:12px;align-items:center;padding:14px 4px;border-bottom:1px solid var(--em)}
+.row .t{flex:1;min-width:0;overflow-wrap:anywhere}.row small{display:block;color:var(--mu)}
+.sheikh{cursor:pointer}.star{color:var(--gold);font-size:2rem}
+.row.on{background:var(--em);border-radius:8px;padding-inline:10px}
+#player{position:fixed;bottom:0;inset-inline:0;background:var(--em);border-top:2px solid var(--gold);padding:8px 16px calc(8px + env(safe-area-inset-bottom))}
+#player>div{max-width:760px;margin:auto}#now{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#ctl{display:flex;gap:8px;align-items:center;direction:ltr}#ctl input{margin:0;accent-color:var(--gold);flex:1}
+#embed iframe{width:100%;height:152px;border:0}
+dialog{background:var(--bg);color:var(--tx);border:1px solid var(--gold);border-radius:12px;width:min(92vw,420px)}
+#msg{position:fixed;top:12px;inset-inline:16px;background:var(--gold);color:#090D0C;border-radius:8px;padding:8px 14px;z-index:9}
+</style></head><body>
+<header><h1>نوادر التلاوات</h1><div><button id="authBtn">دخول</button> <button id="lock" aria-label="لوحة المدير">🔒</button></div></header>
+<nav><button data-v="home">الشيوخ</button><button data-v="saved">محفوظاتي (بدون نت)</button><button data-v="add">إضافة تلاوة</button></nav>
+<main id="app" aria-live="polite"></main>
+<div id="player" hidden><div>
+<div id="embed"></div><div id="now"></div>
+<div id="ctl"><button id="prev" aria-label="السابقة">⏮</button><button id="pp" aria-label="تشغيل أو إيقاف">▶</button><button id="next" aria-label="التالية">⏭</button>
+<input id="seek" type="range" min="0" max="1000" value="0" aria-label="التقديم والتأخير"><span id="time">0:00</span></div>
+<audio id="au" preload="metadata"></audio></div></div>
+<dialog id="dlg"></dialog><div id="msg" role="status" hidden></div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script>
+const SUPABASE_URL="https://rwufykxqtdlcuftfkecy.supabase.co";
+const SUPABASE_ANON_KEY="sb_publishable_lR79TIMf_ksyJ5_mtPMd4Q_Bn5Sgwvr";
+const ADMIN_PIN="2026"; // يخفي اللوحة فقط؛ الحماية الفعلية في سياسات قاعدة البيانات
+const sb=window.supabase?.createClient(SUPABASE_URL,SUPABASE_ANON_KEY);
+const $=s=>document.querySelector(s),app=$('#app'),au=$('#au'),AUDIO='tilawat-audio';
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>`&#${c.charCodeAt(0)};`);
+let user=null,isAdmin=false,pin=false,view='home',list=[],idx=-1,yt=null,token=0,draw=0,timer;
+let saved=[];try{saved=JSON.parse(localStorage.saved||'[]')}catch{}
+const toast=t=>{const m=$('#msg');m.textContent=t;m.hidden=false;clearTimeout(timer);timer=setTimeout(()=>m.hidden=true,4000)};
+const q=async p=>{const {data,error}=await p;if(error)throw error;return data};
+const run=f=>async(...a)=>{try{await f(...a)}catch(e){console.error(e);toast(e.code==='23505'?'الاسم موجود وقيد المراجعة':navigator.onLine?'تعذر التنفيذ: '+e.message:'لا يوجد اتصال. افتح محفوظاتي')}};
+
+function row(r,i,extra=''){return `<div class="row${list[idx]?.id===r.id?' on':''}" data-id="${esc(r.id)}"><button data-play="${i}" aria-label="تشغيل">▶</button>
+<div class="t">${esc(r.title)}<small>${esc(r.sheikh||'')} ${r.type}</small></div>${extra}</div>`}
+const tools=(r,i)=>(r.type==='mp3'?`<button data-save="${i}">حفظ بدون نت</button>`:'')+(isAdmin&&pin?`<button data-del="${esc(r.id)}">حذف</button>`:'');
+
+let shown=[];
+const views={
+ async home(n){
+  app.innerHTML='<input id="search" type="search" placeholder="ابحث عن شيخ" aria-label="ابحث عن شيخ"><div id="cards">جارٍ التحميل…</div>';
+  const d=await q(sb.from('sheikhs').select('id,name,bio,recitations(count)').eq('is_approved',true).eq('recitations.is_approved',true).order('name'));
+  if(n!==draw)return;
+  const paint=()=>{const s=$('#search').value.trim();$('#cards').innerHTML=d.filter(x=>x.name.includes(s)).map(x=>`<div class="row sheikh" tabindex="0" role="button" data-sheikh="${x.id}" data-name="${esc(x.name)}"><span class="star">۞</span><div class="t"><b>${esc(x.name)}</b><small>${esc(x.bio||'')}</small></div><span>التلاوات: ${x.recitations[0]?.count??0}</span></div>`).join('')||'<p>لا يوجد شيوخ بعد. أضف أول تلاوة.</p>'};
+  $('#search').oninput=paint;paint();
+ },
+ async sheikh(n,id,name){
+  app.innerHTML=`<h2>${esc(name)}</h2><div id="rows"></div><button id="more" hidden>عرض المزيد</button>`;
+  const items=[];
+  const load=run(async()=>{const d=await q(sb.from('recitations').select('*').eq('sheikh_id',id).eq('is_approved',true).order('created_at').order('id').range(items.length,items.length+29));
+   if(n!==draw)return;items.push(...d.map(r=>({...r,sheikh:name})));shown=items;
+   $('#rows').innerHTML=items.map((r,i)=>row(r,i,tools(r,i))).join('')||'<p>لا توجد تلاوات معتمدة بعد.</p>';$('#more').hidden=d.length<30});
+  $('#more').onclick=load;await load();
+ },
+ saved(){shown=saved;app.innerHTML='<h2>محفوظاتي</h2>'+(saved.map((r,i)=>row(r,i,`<button data-unsave="${i}">إزالة</button>`)).join('')||'<p>اضغط «حفظ بدون نت» على أي تلاوة MP3 لتظهر هنا.</p>')},
+ async add(n){
+  if(!user){app.innerHTML='<p>سجّل الدخول لإضافة تلاوة.</p>';return authDialog()}
+  const s=await q(sb.from('sheikhs').select('id,name').order('name'));if(n!==draw)return;
+  app.innerHTML=`<h2>إضافة تلاوة جديدة</h2><form id="f">
+  <select name="sheikh" aria-label="الشيخ"><option value="">شيخ جديد</option>${s.map(x=>`<option value="${x.id}">${esc(x.name)}</option>`).join('')}</select>
+  <input name="name" placeholder="اسم الشيخ الجديد" maxlength="80"><input name="bio" placeholder="نبذة مختصرة عنه" maxlength="300">
+  <input name="title" placeholder="عنوان التلاوة: سورة الحشر - تسجيل نادر" required minlength="2" maxlength="150">
+  <label>ملف MP3 أو M4A (حتى 50 ميجابايت)<input name="file" type="file" accept=".mp3,.m4a,audio/mpeg,audio/mp4"></label>
+  <input name="url" type="url" dir="ltr" placeholder="أو الصق رابط MP3 أو YouTube أو Spotify"><button class="go">إرسال التلاوة</button></form>`;
+  $('#f').onsubmit=run(submit);
+ },
+ async admin(n){
+  const [p,a,s]=await Promise.all([
+   q(sb.from('recitations').select('*,sheikhs(name)').eq('is_approved',false).order('created_at').limit(100)),
+   q(sb.from('recitations').select('*,sheikhs(name)').eq('is_approved',true).order('created_at',{ascending:false}).limit(100)),
+   q(sb.from('sheikhs').select('id,name').order('name'))]);
+  if(n!==draw)return;shown=[...p,...a].map(r=>({...r,sheikh:r.sheikhs.name}));
+  app.innerHTML=`<h2>لوحة المدير</h2><button data-v="add" class="go">إضافة تلاوة منشورة فوراً</button>
+  <h2>قيد المراجعة (${p.length})</h2>${shown.slice(0,p.length).map((r,i)=>row(r,i,`<a href="${esc(r.url)}" target="_blank" rel="noopener">الرابط</a><button data-ok="${r.id}" data-s="${r.sheikh_id}">موافقة</button><button data-del="${r.id}">رفض وحذف</button>`)).join('')||'<p>لا شيء ينتظر المراجعة.</p>'}
+  <h2>أحدث المنشورة</h2>${shown.slice(p.length).map((r,i)=>row(r,i+p.length,`<button data-del="${r.id}">حذف</button>`)).join('')}
+  <h2>الشيوخ</h2>${s.map(x=>`<div class="row"><div class="t">${esc(x.name)}</div><button data-delsheikh="${x.id}">حذف الشيخ</button></div>`).join('')}`;
+ }
+};
+let current=['home'];
+const go=run(async(v,...a)=>{view=v;current=[v,...a];const n=++draw;shown=[];
+ document.querySelectorAll('nav button').forEach(b=>b.setAttribute('aria-current',b.dataset.v===v));
+ if(!sb&&v!=='saved'){app.innerHTML='<p>تعذر الاتصال. محفوظاتك متاحة في تبويبها.</p>';return}
+ await views[v](n,...a)});
+
+function detect(u){const x=new URL(u);if(x.protocol!=='https:')throw Error('استخدم رابط https');
+ const h=x.hostname.replace(/^(www|m|music)\./,'');
+ if(['youtube.com','youtu.be'].includes(h)){if(!ytId(u))throw Error('رابط YouTube لا يحتوي على فيديو');return'youtube'}
+ if(h==='open.spotify.com'){if(!spPath(u))throw Error('رابط Spotify غير مدعوم');return'spotify'}
+ if(/\.(mp3|m4a)$/i.test(x.pathname))return'mp3';
+ throw Error('الرابط يجب أن يكون ملف MP3/M4A مباشراً أو YouTube أو Spotify')}
+const ytId=u=>u.match(/(?:youtu\.be\/|[?&]v=|\/(?:embed|shorts|live)\/)([\w-]{11})/)?.[1];
+const spPath=u=>u.match(/open\.spotify\.com\/(?:intl-\w+\/)?((?:track|episode)\/\w+)/)?.[1];
+
+async function submit(e){
+ e.preventDefault();const f=e.target,btn=f.querySelector('.go'),file=f.file.files[0],title=f.title.value.trim();
+ let url=f.url.value.trim(),type='mp3',path=null,sid=f.sheikh.value;
+ if(!sid&&f.name.value.trim().length<2)throw Error('اكتب اسم الشيخ');
+ if(!file&&!url)throw Error('اختر ملفاً أو الصق رابطاً');
+ if(!file)type=detect(url);
+ const ok=isAdmin&&pin;btn.disabled=true;
+ try{
+  if(!sid)sid=(await q(sb.from('sheikhs').insert({name:f.name.value.trim(),bio:f.bio.value.trim(),is_approved:ok}).select('id').single())).id;
+  else if(ok)await q(sb.from('sheikhs').update({is_approved:true}).eq('id',sid));
+  if(file){const ext=file.name.split('.').pop().toLowerCase();if(!['mp3','m4a'].includes(ext))throw Error('الملف يجب أن يكون MP3 أو M4A');
+   path=`${user.id}/${crypto.randomUUID()}.${ext}`;
+   await q(sb.storage.from('audio-files').upload(path,file,{contentType:ext==='mp3'?'audio/mpeg':'audio/mp4',cacheControl:'31536000'}));
+   url=sb.storage.from('audio-files').getPublicUrl(path).data.publicUrl}
+  await q(sb.from('recitations').insert({sheikh_id:sid,title,url,type,storage_path:path,is_approved:ok}));
+  f.reset();toast(ok?'نُشرت التلاوة':'أُرسلت التلاوة وستظهر بعد موافقة المدير');
+ }finally{btn.disabled=false}
+}
+
+const store=()=>{try{localStorage.saved=JSON.stringify(saved)}catch{}};
+async function save(r,quiet){
+ if(!user){if(!quiet)authDialog();return}
+ if(!window.caches)return quiet||toast('الحفظ يحتاج استضافة على https');
+ try{const c=await caches.open(AUDIO);if(!await c.match(r.url)){const res=await fetch(r.url,{mode:'cors'});if(res.status!==200)throw 0;await c.put(r.url,res)}
+  if(!saved.some(x=>x.id===r.id)){saved.push({id:r.id,title:r.title,url:r.url,type:'mp3',sheikh:r.sheikh,sheikh_id:r.sheikh_id});store()}
+  navigator.storage?.persist?.();if(!quiet)toast('حُفظت للاستماع بدون نت')
+ }catch{if(!quiet)toast('تعذر الحفظ: الموقع المصدر يمنع التنزيل أو المساحة ممتلئة')}
+}
+
+const script=src=>new Promise((ok,no)=>{const s=document.createElement('script');s.src=src;s.onload=ok;s.onerror=()=>{s.remove();no(Error('تعذر تحميل المشغل'))};document.head.append(s)});
+let ytReady;
+const loadYT=()=>ytReady||=new Promise((ok,no)=>{window.onYouTubeIframeAPIReady=ok;script('https://www.youtube.com/iframe_api').catch(e=>{ytReady=null;no(e)})});
+const play=run(async(items,i)=>{
+ const r=items[i];if(!r)return;const t=++token;
+ // نشغّل من قائمة الشيخ نفسه فقط
+ list=items.filter(x=>x.sheikh_id===r.sheikh_id);idx=list.indexOf(r);
+ au.pause();au.removeAttribute('src');yt?.destroy?.();yt=null;$('#embed').innerHTML='';
+ $('#player').hidden=false;$('#now').textContent=r.title+' | '+r.sheikh;$('#seek').value=0;$('#time').textContent='0:00';
+ $('#seek').disabled=$('#pp').disabled=r.type==='spotify';$('#pp').textContent='▶';
+ document.querySelectorAll('.row[data-id]').forEach(e=>e.classList.toggle('on',e.dataset.id===r.id));
+ if(r.type==='mp3'){au.src=r.url;au.play().catch(()=>{});save(r,true);
+  if('mediaSession'in navigator)navigator.mediaSession.metadata=new MediaMetadata({title:r.title,artist:r.sheikh})}
+ else if(!navigator.onLine)toast('هذه التلاوة تحتاج اتصالاً بالإنترنت');
+ else if(r.type==='spotify')$('#embed').innerHTML=`<iframe title="Spotify" allow="autoplay; encrypted-media" src="https://open.spotify.com/embed/${spPath(r.url)}"></iframe>`;
+ else{await loadYT();if(t!==token)return;$('#embed').innerHTML='<div id="yt"></div>';
+  yt=new YT.Player('yt',{width:'100%',height:200,videoId:ytId(r.url),playerVars:{autoplay:1,playsinline:1},events:{onStateChange:e=>{$('#pp').textContent=e.data===1?'⏸':'▶';if(e.data===0)step(1)}}})}
+});
+const step=d=>play(list,idx+d);
+const progress=(c,d)=>{if(!d)return;$('#seek').value=c/d*1000;const s=Math.floor(c);$('#time').textContent=`${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`};
+au.ontimeupdate=()=>progress(au.currentTime,au.duration);
+au.onplay=()=>$('#pp').textContent='⏸';au.onpause=()=>$('#pp').textContent='▶';au.onended=()=>step(1);
+setInterval(()=>{if(yt?.getDuration)progress(yt.getCurrentTime(),yt.getDuration())},1000);
+$('#pp').onclick=()=>{if(yt?.getPlayerState)yt.getPlayerState()===1?yt.pauseVideo():yt.playVideo();else if(au.src)au.paused?au.play():au.pause()};
+$('#prev').onclick=()=>step(-1);$('#next').onclick=()=>step(1);
+$('#seek').oninput=e=>{const p=e.target.value/1000;if(yt?.seekTo)yt.seekTo(p*yt.getDuration(),true);else if(au.duration)au.currentTime=p*au.duration};
+if('mediaSession'in navigator){navigator.mediaSession.setActionHandler('previoustrack',()=>step(-1));navigator.mediaSession.setActionHandler('nexttrack',()=>step(1))}
+
+const dlg=$('#dlg');
+function authDialog(){if(!sb)return;
+ dlg.innerHTML=`<form id="af"><h2>حسابك</h2><input name="email" type="email" placeholder="البريد الإلكتروني" required dir="ltr"><input name="pw" type="password" placeholder="كلمة المرور" required minlength="6"><button class="go" value="in">دخول</button> <button value="up">إنشاء حساب</button> <button type="button" onclick="dlg.close()">إغلاق</button></form>`;
+ dlg.open||dlg.showModal();
+ $('#af').onsubmit=run(async e=>{e.preventDefault();const f=e.target,c={email:f.email.value,password:f.pw.value};
+  const d=await q(e.submitter?.value==='up'?sb.auth.signUp(c):sb.auth.signInWithPassword(c));
+  dlg.close();toast(d.session?'تم تسجيل الدخول':'افتح رسالة التأكيد في بريدك ثم سجّل الدخول')});
+}
+$('#authBtn').onclick=()=>user?run(async()=>{await sb.auth.signOut();toast('تم الخروج')})():authDialog();
+$('#lock').onclick=()=>{
+ dlg.innerHTML='<form id="pf"><h2>رمز المدير</h2><input name="pin" type="password" inputmode="numeric" required><button class="go">فتح</button> <button type="button" onclick="dlg.close()">إغلاق</button></form>';dlg.showModal();
+ $('#pf').onsubmit=e=>{e.preventDefault();if(e.target.pin.value!==ADMIN_PIN)return toast('الرمز غير صحيح');dlg.close();
+  if(!user){toast('سجّل الدخول بحساب المدير أولاً');return authDialog()}
+  if(!isAdmin)return toast('هذا الحساب ليس مديراً (راجع schema.sql)');pin=true;go('admin')}};
+
+const removeFiles=async rows=>{const p=rows.map(x=>x.storage_path).filter(Boolean);if(p.length)await q(sb.storage.from('audio-files').remove(p))};
+document.addEventListener('click',run(async e=>{
+ const el=e.target.closest('[data-v],[data-sheikh],[data-play],[data-save],[data-unsave],[data-ok],[data-del],[data-delsheikh]');if(!el)return;const d=el.dataset;
+ if(d.v)return go(d.v);
+ if(d.sheikh)return go('sheikh',d.sheikh,d.name);
+ if(d.play)return play(shown,+d.play);
+ if(d.save)return save(shown[d.save]);
+ if(d.unsave){const [r]=saved.splice(+d.unsave,1);store();if(!saved.some(x=>x.url===r.url))await(await caches.open(AUDIO)).delete(r.url);return go('saved')}
+ if(d.ok){await q(sb.from('sheikhs').update({is_approved:true}).eq('id',d.s));await q(sb.from('recitations').update({is_approved:true}).eq('id',d.ok));toast('نُشرت التلاوة');return go(...current)}
+ if(!confirmTwice(el))return;
+ if(d.del){const rows=await q(sb.from('recitations').delete().eq('id',d.del).select('storage_path'));await removeFiles(rows)}
+ else{const rows=await q(sb.from('recitations').select('storage_path').eq('sheikh_id',d.delsheikh));await removeFiles(rows);await q(sb.from('sheikhs').delete().eq('id',d.delsheikh))}
+ toast('تم الحذف');go(...current);
+}));
+function confirmTwice(b){if(b.dataset.sure)return true;b.dataset.sure=1;b.textContent='اضغط للتأكيد';return false}
+document.addEventListener('keydown',e=>{if(e.key==='Enter'&&e.target.matches('.sheikh'))e.target.click()});
+
+sb?.auth.onAuthStateChange((_,s)=>setTimeout(async()=>{user=s?.user||null;$('#authBtn').textContent=user?'خروج':'دخول';
+ isAdmin=false;if(user){const {data}=await sb.rpc('is_admin');isAdmin=!!data}else pin=false;
+ if(view==='add'||view==='admin')go(user?view:'home')}));
+if('serviceWorker'in navigator)navigator.serviceWorker.register('sw.js').catch(console.error);
+addEventListener('offline',()=>{toast('أنت بدون نت، هذه محفوظاتك');go('saved')});
+go(navigator.onLine?'home':'saved');
+</script></body></html>
